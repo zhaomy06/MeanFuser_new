@@ -145,7 +145,7 @@ def main(cfg: DictConfig) -> None:
                 cache_path=cfg.cache_path,
                 feature_builders=agent.get_feature_builders(),
                 target_builders=agent.get_target_builders(),
-                log_names=cfg.test_logs,
+                log_names=cfg.val_logs,
                 is_training=False,
             )
     else:

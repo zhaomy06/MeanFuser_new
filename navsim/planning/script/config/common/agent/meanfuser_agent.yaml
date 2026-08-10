@@ -10,6 +10,9 @@ config:
   
   num_proposals: 8
   navtrain_mean_std_path: 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+  use_mode_selection: True
+  anchor_warmup_epochs: 25
+  anchor_switch_epochs: 40
 
   noise_type: 'multi_gaussian'  # 'gaussian', 'norm_trajs', 'multi_gaussian'
 
@@ -22,5 +25,5 @@ config:
     interval_length: 0.5
 
 checkpoint_path: null
-lr: 1e-4
+lr: 2e-4
 max_epochs: 100

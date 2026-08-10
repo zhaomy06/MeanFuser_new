@@ -90,9 +90,10 @@ class MeanfuserAgent(AbstractAgent):
             features: Dict[str, torch.Tensor],
             targets: Dict[str, torch.Tensor],
             predictions: Dict[str, torch.Tensor],
-            tokens=None
+            tokens=None,
+            current_epoch=0,
     ):
-        loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets)
+        loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets, current_epoch=current_epoch)
 
         if not self.training:
             if self.pdm_score_computer is not None:

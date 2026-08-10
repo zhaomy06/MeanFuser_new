@@ -34,6 +34,10 @@ class MeanfuserConfig:
     num_proposals: int = 8  # Number of proposals for the mean flow model
     navtrain_mean_std_path: str = 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
 
+    use_mode_selection: bool = False  # Enable anchor mode selection head
+    anchor_warmup_epochs: int = 25
+    anchor_switch_epochs: int = 40
+
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
 
@@ -58,8 +62,8 @@ class MeanfuserConfig:
     latent_rad_thresh: float = 4 * np.pi / 9
     
     lr_mult_backbone: float = 1.0
-    backbone_wd: float = 0
-    weight_decay: float = 0
+    backbone_wd: float = 0.1
+    weight_decay: float = 0.1
 
     max_height_lidar: float = 100.0
     pixels_per_meter: float = 4.0
@@ -118,7 +122,9 @@ class MeanfuserConfig:
     # loss weights
     bev_semantic_loss_weight: float = 1.0
     meanflow_loss_weight: float = 7.0
+    mode_selection_weight: float = 1.0
     arm_loss_weight: float = 2.0
+    negative_loss_weight: float = 1.5
 
     # BEV mapping
     bev_semantic_classes = {
