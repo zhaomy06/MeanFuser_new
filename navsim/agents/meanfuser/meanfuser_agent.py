@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import math
 from typing import Any, Union, Dict, List
 import torch
@@ -48,10 +47,6 @@ class MeanfuserAgent(AbstractAgent):
         self._checkpoint_path = checkpoint_path
         self.meanfuser_model = MeanfuserModel(config)
         self.max_epochs = max_epochs
-
-        from navsim.agents.meanfuser.pdm_score import ComputePDMScore
-        pdm_score_cache_path = os.environ.get('PDM_SCORE_CACHE_PATH', 'navtest_v1_metric_cache')
-        self.pdm_score_computer = ComputePDMScore(cache_path=pdm_score_cache_path)
 
     def name(self) -> str:
         """Inherited, see superclass."""
@@ -95,12 +90,6 @@ class MeanfuserAgent(AbstractAgent):
             current_epoch=0,
     ):
         loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets, current_epoch=current_epoch)
-
-        if not self.training:
-            if self.pdm_score_computer is not None:
-                pdm_scores = self.pdm_score_computer.get_pdm_scores(predictions["trajectory"], targets["token"])
-                loss_dict.update(pdm_scores)
-        
         return loss_dict
 
     def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
@@ -138,29 +127,12 @@ class MeanfuserAgent(AbstractAgent):
 
     def get_training_callbacks(self) -> List[pl.Callback]:
 
-        if os.environ.get("SAVE_ALL_CHECKPOINTS", "0") == "1":
-            ckpt_callback = ModelCheckpoint(
-                save_top_k=-1,
-                monitor="val_score",
-                mode="max",
-                dirpath=f"{self._config.output_dir}/",
-                filename="{epoch:02d}-{val_score:.4f}",
-                every_n_epochs=int(os.environ.get("CHECKPOINT_EVERY_N_EPOCHS", "1")),
-                save_on_train_epoch_end=False,
-            )
-            lr_monitor = pl.callbacks.LearningRateMonitor(logging_interval="step")
-            return [ckpt_callback, lr_monitor,]
-
-        # val_score = "val_loss"
-        # filename = "{epoch:02d}-{val_loss:.4f}"
-        # mode='min'
-        val_score = "val_score"
-        filename = "{epoch:02d}-{val_score:.4f}"
-        mode='max'
+        filename = "{epoch:02d}-{val_loss:.4f}"
+        mode='min'
 
         ckpt_callback = ModelCheckpoint(
-            save_top_k=10,
-            monitor=val_score,
+            save_top_k=100,
+            monitor="val_loss",
             mode=mode,
             dirpath=f"{self._config.output_dir}/",
             filename=filename,

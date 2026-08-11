@@ -15,65 +15,68 @@ from navsim.agents.meanfuser.utils import cumsum_traj, diff_traj
 from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_ORI
 from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
-from navsim.agents.meanfuser.arm_model import ARMModel
+
+
+def _sigmoid_focal_loss(
+    pred: torch.Tensor, target: torch.Tensor, gamma: float = 2.0, alpha: float = 0.25
+) -> torch.Tensor:
+    p = pred.sigmoid()
+    pt = (1 - p) * target + p * (1 - target)
+    weight = (alpha * target + (1 - alpha) * (1 - target)) * pt.pow(gamma)
+    return (F.binary_cross_entropy_with_logits(pred, target, reduction="none") * weight).mean()
 
 
 class ModeSelectionHead(nn.Module):
-    def __init__(self, config: MeanfuserConfig, num_anchors: int):
+    def __init__(self, config: MeanfuserConfig, cluster_trajs: torch.Tensor):
         super().__init__()
         dim = config.tf_d_model
 
-        self.bev_query_norm = nn.LayerNorm(dim)
-        self.ctx_query_norm = nn.LayerNorm(dim)
-        self.classifier = nn.Sequential(
-            nn.Linear(dim * 2, 256),
+        self.register_buffer("cluster_trajs", cluster_trajs.detach().clone())
+        self.anchor_encoder = nn.Sequential(
+            nn.Linear(HORIZON * ACTION_DIM_ORI, dim),
             nn.ReLU(inplace=True),
-            nn.LayerNorm(256),
-            nn.Linear(256, 128),
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim),
             nn.ReLU(inplace=True),
-            nn.LayerNorm(128),
-            nn.Linear(128, num_anchors),
+            nn.LayerNorm(dim),
         )
-        self.anchor_bias = nn.Parameter(torch.zeros(num_anchors))
 
-        self._init_weights()
-
-    def _init_weights(self):
-        for module in self.classifier.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.normal_(module.weight, std=0.02)
-                nn.init.zeros_(module.bias)
-            elif isinstance(module, nn.LayerNorm):
-                nn.init.ones_(module.weight)
-                nn.init.zeros_(module.bias)
+        self.bev_cross_attn = nn.MultiheadAttention(dim, config.tf_num_head, dropout=0.0, batch_first=True)
+        self.bev_norm = nn.LayerNorm(dim)
+        self.ctx_cross_attn = nn.MultiheadAttention(dim, config.tf_num_head, dropout=0.0, batch_first=True)
+        self.ctx_norm = nn.LayerNorm(dim)
+        self.score_head = nn.Sequential(
+            nn.Linear(dim * 2, dim),
+            nn.ReLU(inplace=True),
+            nn.LayerNorm(dim),
+            nn.Linear(dim, 1),
+        )
+        nn.init.constant_(self.score_head[-1].bias, math.log(0.01 / 0.99))
 
     def forward(self, encoder_output: dict) -> torch.Tensor:
-        bev_query = self.bev_query_norm(encoder_output['trajectory_query'])
-        bev_feat = F.scaled_dot_product_attention(
-            bev_query,
-            encoder_output['bev_query'],
-            encoder_output['bev_query'],
-        ).squeeze(1)
+        batch_size = encoder_output['bev_query'].shape[0]
 
-        ctx_query = self.ctx_query_norm(bev_feat.unsqueeze(1))
-        ctx_feat = F.scaled_dot_product_attention(
-            ctx_query,
-            encoder_output['context_query'],
-            encoder_output['context_query'],
-        ).squeeze(1)
+        anchor_flat = self.cluster_trajs.view(self.cluster_trajs.shape[0], -1)
+        anchor_feat = self.anchor_encoder(anchor_flat).unsqueeze(0).expand(batch_size, -1, -1)
 
-        scene_feat = torch.cat([ctx_feat, encoder_output['status_query'].squeeze(1)], dim=-1)
-        return self.classifier(scene_feat) + self.anchor_bias
+        bev = encoder_output['bev_query']
+        attn_out, _ = self.bev_cross_attn(anchor_feat, bev, bev)
+        anchor_feat = self.bev_norm(anchor_feat + attn_out)
+
+        context = encoder_output['context_query']
+        attn_out, _ = self.ctx_cross_attn(anchor_feat, context, context)
+        anchor_feat = self.ctx_norm(anchor_feat + attn_out)
+
+        status = encoder_output['status_query'].expand(-1, anchor_feat.shape[1], -1)
+        return self.score_head(torch.cat([anchor_feat, status], dim=-1)).squeeze(-1)
 
 
-def compute_anchor_targets(trajectories, cluster_trajs, temperature):
+def compute_anchor_labels(trajectories, cluster_trajs):
     dist = torch.norm(
         trajectories[:, None, :, :] - cluster_trajs[None, :, :, :],
         dim=-1,
     ).mean(dim=-1)
-    anchor_label = dist.argmin(dim=-1)
-    soft_anchor_target = F.softmax(-dist / temperature, dim=-1)
-    return anchor_label, soft_anchor_target
+    return dist.argmin(dim=-1)
 
 
 class MeanFlowHead(nn.Module):
@@ -346,10 +349,8 @@ class MeanfuserModel(nn.Module):
 
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
-        self._arm_model_head = ARMModel(config)
         if config.noise_type == 'multi_gaussian':
-            num_anchors = self._meanflow_head.gaussian_mean.shape[0]
-            self._mode_selection_head = ModeSelectionHead(config, num_anchors)
+            self._mode_selection_head = ModeSelectionHead(config, self._meanflow_head.cluster_trajs.data)
         else:
             self._mode_selection_head = None
 
@@ -411,31 +412,15 @@ class MeanfuserModel(nn.Module):
         if self._mode_selection_head is not None and self._config.use_mode_selection:
             mode_logits = predictions.pop('mode_logits')
             cluster_trajs = self._meanflow_head.cluster_trajs.to(targets['trajectory'].device)
-            anchor_label, soft_anchor_target = compute_anchor_targets(
-                targets['trajectory'],
-                cluster_trajs,
-                self._config.mode_soft_label_temperature,
-            )
-            mode_loss = F.kl_div(
-                F.log_softmax(mode_logits, dim=-1),
-                soft_anchor_target.detach(),
-                reduction='batchmean',
-            )
+            anchor_label = compute_anchor_labels(targets['trajectory'], cluster_trajs)
+            target_onehot = F.one_hot(anchor_label, mode_logits.shape[1]).float()
+            mode_loss = _sigmoid_focal_loss(mode_logits, target_onehot)
 
             with torch.no_grad():
                 pred_anchor = mode_logits.detach().argmax(dim=-1)
                 mode_top1_acc = (pred_anchor == anchor_label).float().mean()
 
-                warmup_epochs = self._config.anchor_warmup_epochs
-                switch_epochs = self._config.anchor_switch_epochs
-                if current_epoch < warmup_epochs:
-                    selected_anchor_index = anchor_label
-                elif current_epoch < switch_epochs:
-                    p_pred = (current_epoch - warmup_epochs) / max(switch_epochs - warmup_epochs, 1)
-                    use_pred = torch.rand_like(anchor_label.float()) < p_pred
-                    selected_anchor_index = torch.where(use_pred, pred_anchor, anchor_label)
-                else:
-                    selected_anchor_index = pred_anchor
+            selected_anchor_index = anchor_label
 
         meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'], selected_anchor_index=selected_anchor_index)
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(encoder_output['bev_feature_upscale'], targets)
@@ -443,16 +428,10 @@ class MeanfuserModel(nn.Module):
         loss = self._config.meanflow_loss_weight * meanflow_loss \
                + self._config.mode_selection_weight * mode_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
-        if not (self._mode_selection_head is not None and self._config.use_mode_selection):
-            arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
-            loss = loss + self._config.arm_loss_weight * arm_loss
-        else:
-            arm_loss = None
         
         results.update({
             "loss": loss,
             "meanflow_loss": self._config.meanflow_loss_weight * meanflow_loss,
-            "arm_loss": None if arm_loss is None else self._config.arm_loss_weight * arm_loss,
             "mode_loss": self._config.mode_selection_weight * mode_loss,
             "mode_top1_acc": mode_top1_acc,
             "bev_semantic_loss": self._config.bev_semantic_loss_weight * bev_semantic_loss,
@@ -481,10 +460,6 @@ class MeanfuserModel(nn.Module):
         )
         results.update(trajectorys)
 
-        if self._mode_selection_head is not None and self._config.use_mode_selection:
-            results['trajectory'] = trajectorys['pred_trajectorys'].squeeze(1)
-        else:
-            arm_model_output = self._arm_model_head(trajectorys, encoder_output)
-            results.update(arm_model_output)
+        results['trajectory'] = trajectorys['pred_trajectorys'].squeeze(1)
         
         return results
