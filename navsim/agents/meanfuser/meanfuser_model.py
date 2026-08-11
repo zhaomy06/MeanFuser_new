@@ -66,12 +66,14 @@ class ModeSelectionHead(nn.Module):
         return self.classifier(scene_feat) + self.anchor_bias
 
 
-def compute_anchor_labels(trajectories, cluster_trajs):
+def compute_anchor_targets(trajectories, cluster_trajs, temperature):
     dist = torch.norm(
         trajectories[:, None, :, :] - cluster_trajs[None, :, :, :],
         dim=-1,
     ).mean(dim=-1)
-    return dist.argmin(dim=-1)
+    anchor_label = dist.argmin(dim=-1)
+    soft_anchor_target = F.softmax(-dist / temperature, dim=-1)
+    return anchor_label, soft_anchor_target
 
 
 class MeanFlowHead(nn.Module):
@@ -409,8 +411,16 @@ class MeanfuserModel(nn.Module):
         if self._mode_selection_head is not None and self._config.use_mode_selection:
             mode_logits = predictions.pop('mode_logits')
             cluster_trajs = self._meanflow_head.cluster_trajs.to(targets['trajectory'].device)
-            anchor_label = compute_anchor_labels(targets['trajectory'], cluster_trajs)
-            mode_loss = F.cross_entropy(mode_logits, anchor_label)
+            anchor_label, soft_anchor_target = compute_anchor_targets(
+                targets['trajectory'],
+                cluster_trajs,
+                self._config.mode_soft_label_temperature,
+            )
+            mode_loss = F.kl_div(
+                F.log_softmax(mode_logits, dim=-1),
+                soft_anchor_target.detach(),
+                reduction='batchmean',
+            )
 
             with torch.no_grad():
                 pred_anchor = mode_logits.detach().argmax(dim=-1)

@@ -172,12 +172,19 @@ def main(cfg: DictConfig) -> None:
                                 timeout=datetime.timedelta(seconds=3600),
                                 find_unused_parameters=True,)
                     )
+    resume_from_checkpoint = cfg.get("resume_from_checkpoint", None)
+    if resume_from_checkpoint:
+        resume_from_checkpoint = str(resume_from_checkpoint)
+        logger.info("Resuming training from checkpoint: %s", resume_from_checkpoint)
+    else:
+        resume_from_checkpoint = None
     
     logger.info("Starting Training")
     trainer.fit(
         model=lightning_module,
         train_dataloaders=train_dataloader,
         val_dataloaders=val_dataloader,
+        ckpt_path=resume_from_checkpoint,
     )
 
 

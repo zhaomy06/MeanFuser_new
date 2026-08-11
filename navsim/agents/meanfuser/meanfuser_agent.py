@@ -50,7 +50,8 @@ class MeanfuserAgent(AbstractAgent):
         self.max_epochs = max_epochs
 
         from navsim.agents.meanfuser.pdm_score import ComputePDMScore
-        self.pdm_score_computer = ComputePDMScore(cache_path='navtest_v1_metric_cache')
+        pdm_score_cache_path = os.environ.get('PDM_SCORE_CACHE_PATH', 'navtest_v1_metric_cache')
+        self.pdm_score_computer = ComputePDMScore(cache_path=pdm_score_cache_path)
 
     def name(self) -> str:
         """Inherited, see superclass."""
@@ -140,11 +141,12 @@ class MeanfuserAgent(AbstractAgent):
         if os.environ.get("SAVE_ALL_CHECKPOINTS", "0") == "1":
             ckpt_callback = ModelCheckpoint(
                 save_top_k=-1,
-                monitor=None,
+                monitor="val_score",
+                mode="max",
                 dirpath=f"{self._config.output_dir}/",
-                filename="{epoch:02d}",
+                filename="{epoch:02d}-{val_score:.4f}",
                 every_n_epochs=int(os.environ.get("CHECKPOINT_EVERY_N_EPOCHS", "1")),
-                save_on_train_epoch_end=True,
+                save_on_train_epoch_end=False,
             )
             lr_monitor = pl.callbacks.LearningRateMonitor(logging_interval="step")
             return [ckpt_callback, lr_monitor,]

@@ -3,6 +3,8 @@ import torch
 from pathlib import Path
 import lzma
 import pickle
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import hydra
 from hydra.utils import instantiate
 from hydra.core.global_hydra import GlobalHydra
@@ -28,31 +30,57 @@ class ComputePDMScore():
         ]
         pdm_score_cfg = hydra.compose(config_name=FILTER, overrides=overrides)
         self.metric_cache_loader = MetricCacheLoader(Path(pdm_score_cfg.metric_cache_path))
+        self._simulator_cfg = pdm_score_cfg.simulator
+        self._scorer_cfg = pdm_score_cfg.scorer
         self.simulator: PDMSimulator = instantiate(pdm_score_cfg.simulator)
         self.scorer: PDMScorer = instantiate(pdm_score_cfg.scorer)
+        self.max_workers = max(int(os.environ.get("PDM_SCORE_MAX_WORKERS", "1")), 1)
+        self._thread_local = threading.local()
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers) if self.max_workers > 1 else None
+
+    def _get_worker_components(self):
+        if not hasattr(self._thread_local, "simulator"):
+            self._thread_local.simulator = instantiate(self._simulator_cfg)
+            self._thread_local.scorer = instantiate(self._scorer_cfg)
+        return self._thread_local.simulator, self._thread_local.scorer
+
+    def _score_one(self, trajectory, token):
+        metric_cache_path = self.metric_cache_loader.metric_cache_paths[token]
+        with lzma.open(metric_cache_path, "rb") as f:
+            metric_cache: MetricCache = pickle.load(f)
+
+        if trajectory.shape[0] == 40:
+            interval_length = 0.1
+        else:
+            interval_length = 0.5
+        trajectory_sampling = TrajectorySampling(time_horizon=4, interval_length=interval_length)
+        trajectory = Trajectory(trajectory, trajectory_sampling)
+
+        if self._executor is None:
+            simulator = self.simulator
+            scorer = self.scorer
+        else:
+            simulator, scorer = self._get_worker_components()
+
+        return pdm_score(
+            metric_cache=metric_cache,
+            model_trajectory=trajectory,
+            future_sampling=simulator.proposal_sampling,
+            simulator=simulator,
+            scorer=scorer,
+        ).__dict__
 
     def get_pdm_scores(self, trajectorys: Trajectory, tokens: str):
         device = trajectorys.device
         trajectorys = trajectorys.cpu().numpy()
         pdm_scores = {}
-        for trajectory, token in zip(trajectorys, tokens):
-            metric_cache_path = self.metric_cache_loader.metric_cache_paths[token]
-            with lzma.open(metric_cache_path, "rb") as f:
-                metric_cache: MetricCache = pickle.load(f)
-            
-            if trajectory.shape[0] == 40:
-                interval_length = 0.1
-            else:
-                interval_length = 0.5
-            trajectory_sampling = TrajectorySampling(time_horizon=4, interval_length=interval_length)
-            trajectory = Trajectory(trajectory, trajectory_sampling)
-            pdm_result = pdm_score(
-                            metric_cache=metric_cache,
-                            model_trajectory=trajectory,
-                            future_sampling=self.simulator.proposal_sampling,
-                            simulator=self.simulator,
-                            scorer=self.scorer,
-                        ).__dict__
+
+        if self._executor is None:
+            pdm_results = [self._score_one(trajectory, token) for trajectory, token in zip(trajectorys, tokens)]
+        else:
+            pdm_results = list(self._executor.map(lambda item: self._score_one(*item), zip(trajectorys, tokens)))
+
+        for pdm_result in pdm_results:
             for k in pdm_result.keys():
                 if k not in pdm_scores:
                     pdm_scores[k] = []

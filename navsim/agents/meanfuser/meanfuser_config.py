@@ -31,12 +31,13 @@ class MeanfuserConfig:
     
     use_fm_cfg: bool = False  # Use Classifier-free Guidance for the mean flow model
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
-    num_proposals: int = 8  # Number of proposals for the mean flow model
-    navtrain_mean_std_path: str = 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+    num_proposals: int = 16  # Number of proposals for the mean flow model
+    navtrain_mean_std_path: str = 'tools/navtrain_16_mean_std/navtrain_16_mean_std.pkl'
 
     use_mode_selection: bool = False  # Enable anchor mode selection head
     anchor_warmup_epochs: int = 25
     anchor_switch_epochs: int = 40
+    mode_soft_label_temperature: float = 0.5
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder

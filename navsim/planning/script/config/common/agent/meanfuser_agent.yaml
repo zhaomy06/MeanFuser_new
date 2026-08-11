@@ -8,11 +8,12 @@ config:
   ckpt_path: meanfuser_ckpt_path
   lidar_seq_len: 4
   
-  num_proposals: 8
-  navtrain_mean_std_path: 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+  num_proposals: 16
+  navtrain_mean_std_path: 'tools/navtrain_16_mean_std/navtrain_16_mean_std.pkl'
   use_mode_selection: True
   anchor_warmup_epochs: 25
   anchor_switch_epochs: 40
+  mode_soft_label_temperature: 0.5
 
   noise_type: 'multi_gaussian'  # 'gaussian', 'norm_trajs', 'multi_gaussian'
 
