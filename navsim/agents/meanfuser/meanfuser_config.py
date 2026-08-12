@@ -31,8 +31,8 @@ class MeanfuserConfig:
     
     use_fm_cfg: bool = False  # Use Classifier-free Guidance for the mean flow model
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
-    num_proposals: int = 8  # Number of proposals for the mean flow model
-    navtrain_mean_std_path: str = 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+    num_proposals: int = 16  # Number of proposals for the mean flow model
+    navtrain_mean_std_path: str = 'tools/navtrain_16_mean_std/navtrain_16_mean_std.pkl'
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
@@ -119,6 +119,7 @@ class MeanfuserConfig:
     bev_semantic_loss_weight: float = 1.0
     meanflow_loss_weight: float = 7.0
     arm_loss_weight: float = 2.0
+    score_loss_weight: float = 0.5
 
     # BEV mapping
     bev_semantic_classes = {

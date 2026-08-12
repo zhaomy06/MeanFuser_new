@@ -1,5 +1,4 @@
 import math
-import os
 import pickle
 from typing import Dict
 import numpy as np
@@ -15,7 +14,43 @@ from navsim.agents.meanfuser.utils import cumsum_traj, diff_traj
 from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_ORI
 from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
-from navsim.agents.meanfuser.arm_model import ARMModel
+
+
+def _sigmoid_focal_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    gamma: float = 2.0,
+    alpha: float = 0.25,
+) -> torch.Tensor:
+    pred_sigmoid = pred.sigmoid()
+    target = target.type_as(pred)
+    pt = (1 - pred_sigmoid) * target + pred_sigmoid * (1 - target)
+    focal_weight = (alpha * target + (1 - alpha) * (1 - target)) * pt.pow(gamma)
+    return (F.binary_cross_entropy_with_logits(pred, target, reduction='none') * focal_weight).mean()
+
+
+class ScoreHead(nn.Module):
+    def __init__(self, config: MeanfuserConfig):
+        super().__init__()
+        dim = config.tf_d_model
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.SiLU(),
+            nn.Linear(dim, dim),
+            nn.SiLU(),
+            nn.Linear(dim, 1),
+        )
+        self.apply(self._init_weights)
+        nn.init.constant_(self.mlp[-1].bias, math.log(0.01 / 0.99))
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+
+    def forward(self, mode_latent):
+        return self.mlp(mode_latent).squeeze(-1)
 
 
 class MeanFlowHead(nn.Module):
@@ -75,6 +110,7 @@ class MeanFlowHead(nn.Module):
             self.cluster_trajs = nn.Parameter(mean_std['cluster_trajs'], requires_grad=False)
             self.gaussian_mean = nn.Parameter(mean_std['center_points'], requires_grad=False) * 0.5
             self.gaussian_std = nn.Parameter(mean_std['center_std'], requires_grad=False)
+        self.score_head = ScoreHead(config)
     
     def sample_time_steps(self, batch_size, device):
         """Sample time steps (r, t) according to the configured sampler"""
@@ -164,6 +200,17 @@ class MeanFlowHead(nn.Module):
         meanflow_loss = F.l1_loss(v_pred, v_hat)
         
         return meanflow_loss
+
+    def get_score_loss(self, mode_latent, trajectories):
+        if not hasattr(self, 'cluster_trajs'):
+            raise ValueError("Score loss requires multi_gaussian anchors")
+
+        logits = self.score_head(mode_latent)
+        cluster_centers = self.cluster_trajs.unsqueeze(0).to(device=trajectories.device, dtype=trajectories.dtype)
+        dist = torch.norm(trajectories[:, None] - cluster_centers, dim=-1).mean(dim=-1)
+        winner = dist.argmin(dim=-1)
+        target = F.one_hot(winner, logits.shape[1]).type_as(logits)
+        return _sigmoid_focal_loss(logits, target)
     
     @torch.no_grad()
     def sample(self, encoder_output, gt_trajectorys=None):
@@ -196,8 +243,11 @@ class MeanFlowHead(nn.Module):
         if self.config.num_sample_steps == 1:  
             r = torch.zeros(BS*NUM_PROPOSALS, device=device)
             t = torch.ones(BS*NUM_PROPOSALS, device=device)
-            u = self.model(e, r, t, bev_query, context_query, training=False)
+            u, up_features = self.model(e, r, t, bev_query, context_query, training=True)
             x0 = e - u
+            mode_latent = up_features[-1].view(BS, NUM_PROPOSALS, -1)
+            result['mode_latent'] = mode_latent
+            result['scores'] = self.score_head(mode_latent)
         
         elif self.config.num_sample_steps > 1:
             z = e
@@ -255,7 +305,6 @@ class MeanfuserModel(nn.Module):
 
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
-        self._arm_model_head = ARMModel(config)
 
     def encoder(self, features, targets):
         camera_feature: torch.Tensor = features["camera_feature"]
@@ -309,17 +358,17 @@ class MeanfuserModel(nn.Module):
         encoder_output = predictions.pop('encoder_output')
 
         meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'])
-        arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
+        score_loss = self._meanflow_head.get_score_loss(predictions['mode_latent'], targets['trajectory'])
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(encoder_output['bev_feature_upscale'], targets)
 
         loss = self._config.meanflow_loss_weight * meanflow_loss \
-               + self._config.arm_loss_weight * arm_loss \
+               + self._config.score_loss_weight * score_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
         
         results.update({
             "loss": loss,
             "meanflow_loss": self._config.meanflow_loss_weight * meanflow_loss,
-            "arm_loss": self._config.arm_loss_weight * arm_loss,
+            "score_loss": self._config.score_loss_weight * score_loss,
             "bev_semantic_loss": self._config.bev_semantic_loss_weight * bev_semantic_loss,
         })
 
@@ -336,7 +385,10 @@ class MeanfuserModel(nn.Module):
         trajectorys = self._meanflow_head.sample(encoder_output, targets['trajectory'])
         results.update(trajectorys)
 
-        arm_model_output = self._arm_model_head(trajectorys, encoder_output)
-        results.update(arm_model_output)
+        if 'scores' not in trajectorys:
+            raise ValueError("ScoreHead trajectory selection requires num_sample_steps=1")
+        best = trajectorys['scores'].argmax(dim=1)
+        pred = trajectorys['pred_trajectorys']
+        results['trajectory'] = pred[torch.arange(pred.shape[0], device=pred.device), best]
         
         return results

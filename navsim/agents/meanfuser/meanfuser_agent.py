@@ -50,7 +50,8 @@ class MeanfuserAgent(AbstractAgent):
         self.max_epochs = max_epochs
 
         from navsim.agents.meanfuser.pdm_score import ComputePDMScore
-        self.pdm_score_computer = ComputePDMScore(cache_path='navtest_v1_metric_cache')
+        pdm_score_cache_path = os.environ.get('PDM_SCORE_CACHE_PATH', 'navtest_v1_metric_cache')
+        self.pdm_score_computer = ComputePDMScore(cache_path=pdm_score_cache_path)
 
     def name(self) -> str:
         """Inherited, see superclass."""
