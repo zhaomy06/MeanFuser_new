@@ -16,6 +16,7 @@ from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_
 from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
 from navsim.agents.meanfuser.arm_model import ARMModel
+from navsim.agents.meanfuser.single_refiner_model import SingleRefinerModel
 
 
 class ModeSelectionHead(nn.Module):
@@ -347,6 +348,10 @@ class MeanfuserModel(nn.Module):
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
         self._arm_model_head = ARMModel(config)
+        if config.use_single_refiner:
+            self._single_refiner = SingleRefinerModel(config)
+        else:
+            self._single_refiner = None
         if config.noise_type == 'multi_gaussian':
             num_anchors = self._meanflow_head.gaussian_mean.shape[0]
             self._mode_selection_head = ModeSelectionHead(config, num_anchors)
@@ -443,11 +448,17 @@ class MeanfuserModel(nn.Module):
         loss = self._config.meanflow_loss_weight * meanflow_loss \
                + self._config.mode_selection_weight * mode_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
-        if not (self._mode_selection_head is not None and self._config.use_mode_selection):
+
+        arm_loss = None
+        if self._single_refiner is not None and self._config.use_single_refiner and selected_anchor_index is not None:
+            # 训练: schedule-selected anchor -> MeanFlow -> Refiner
+            coarse = self._meanflow_head.sample(encoder_output, targets['trajectory'], selected_anchor_index=selected_anchor_index)
+            refiner_output = self._single_refiner(coarse, encoder_output)
+            refine_loss = self._single_refiner.get_refiner_loss(refiner_output, targets)
+            loss = loss + self._config.refine_loss_weight * refine_loss
+        elif not (self._mode_selection_head is not None and self._config.use_mode_selection):
             arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
             loss = loss + self._config.arm_loss_weight * arm_loss
-        else:
-            arm_loss = None
         
         results.update({
             "loss": loss,
@@ -456,6 +467,7 @@ class MeanfuserModel(nn.Module):
             "mode_loss": self._config.mode_selection_weight * mode_loss,
             "mode_top1_acc": mode_top1_acc,
             "bev_semantic_loss": self._config.bev_semantic_loss_weight * bev_semantic_loss,
+            "refine_loss": self._config.refine_loss_weight * refine_loss if (self._single_refiner is not None and self._config.use_single_refiner and selected_anchor_index is not None) else None,
         })
 
         return results
@@ -481,7 +493,12 @@ class MeanfuserModel(nn.Module):
         )
         results.update(trajectorys)
 
-        if self._mode_selection_head is not None and self._config.use_mode_selection:
+        if self._single_refiner is not None and self._config.use_single_refiner and selected_anchor_index is not None:
+            # 推理: mode-select argmax anchor -> MeanFlow -> Refiner
+            refiner_output = self._single_refiner(trajectorys, encoder_output)
+            results.update(refiner_output)
+            results['trajectory'] = refiner_output['refined_trajectory']
+        elif self._mode_selection_head is not None and self._config.use_mode_selection:
             results['trajectory'] = trajectorys['pred_trajectorys'].squeeze(1)
         else:
             arm_model_output = self._arm_model_head(trajectorys, encoder_output)

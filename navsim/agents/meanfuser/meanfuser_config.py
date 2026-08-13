@@ -38,6 +38,8 @@ class MeanfuserConfig:
     anchor_warmup_epochs: int = 25
     anchor_switch_epochs: int = 40
     mode_soft_label_temperature: float = 0.5
+    use_single_refiner: bool = False  # Enable single trajectory refiner after meanflow
+    refine_loss_weight: float = 2.0
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
