@@ -64,17 +64,17 @@ def build_datasets(cfg: DictConfig, agent: AbstractAgent) -> Tuple[Dataset, Data
         val_scene_filter.log_names = cfg.val_logs
 
     data_path = Path(cfg.navsim_log_path)
-    original_sensor_path = Path(cfg.original_sensor_path)
+    sensor_blobs_path = Path(cfg.get("sensor_blobs_path", cfg.get("original_sensor_path")))
 
     train_scene_loader = SceneLoader(
-        original_sensor_path=original_sensor_path,
+        sensor_blobs_path=sensor_blobs_path,
         data_path=data_path,
         scene_filter=train_scene_filter,
         sensor_config=agent.get_sensor_config(),
     )
 
     val_scene_loader = SceneLoader(
-        original_sensor_path=original_sensor_path,
+        sensor_blobs_path=sensor_blobs_path,
         data_path=data_path,
         scene_filter=val_scene_filter,
         sensor_config=agent.get_sensor_config(),

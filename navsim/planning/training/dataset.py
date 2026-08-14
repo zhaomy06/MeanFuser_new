@@ -215,11 +215,15 @@ class Dataset(torch.utils.data.Dataset):
 
         for builder in self._feature_builders:
             data_dict_path = token_path / (builder.get_unique_name() + ".gz")
+            if data_dict_path.is_file() and not self._force_cache_computation:
+                continue
             data_dict = builder.compute_features(agent_input)
             dump_feature_target_to_pickle(data_dict_path, data_dict)
 
         for builder in self._target_builders:
             data_dict_path = token_path / (builder.get_unique_name() + ".gz")
+            if data_dict_path.is_file() and not self._force_cache_computation:
+                continue
             data_dict = builder.compute_targets(scene)
             dump_feature_target_to_pickle(data_dict_path, data_dict)
 
@@ -245,6 +249,7 @@ class Dataset(torch.utils.data.Dataset):
             data_dict_path = token_path / (builder.get_unique_name() + ".gz")
             data_dict = load_feature_target_from_pickle(data_dict_path)
             targets.update(data_dict)
+            targets["token"] = token
 
         return (features, targets)
 
@@ -301,5 +306,6 @@ class Dataset(torch.utils.data.Dataset):
                 features.update(builder.compute_features(agent_input))
             for builder in self._target_builders:
                 targets.update(builder.compute_targets(scene))
+            targets["token"] = token
 
         return (features, targets)

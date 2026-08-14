@@ -40,6 +40,9 @@ class MeanfuserConfig:
     mode_soft_label_temperature: float = 0.5
     use_single_refiner: bool = False  # Enable single trajectory refiner after meanflow
     refine_loss_weight: float = 2.0
+    long_trajectory_additional_poses: int = 0
+    refine_long_loss_weight: float = 1.0
+    refine_long_target_prob: float = 0.5
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder

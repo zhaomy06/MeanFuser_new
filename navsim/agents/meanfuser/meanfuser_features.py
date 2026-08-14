@@ -2,6 +2,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
+from scipy.interpolate import CubicSpline
 from shapely import affinity
 from shapely.geometry import Polygon, LineString
 from torchvision import transforms
@@ -128,6 +129,8 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
     def get_unique_name(self) -> str:
         """Inherited, see superclass."""
+        if self._config.long_trajectory_additional_poses > 0:
+            return "transfuser_target_longtarget"
         return "transfuser_target"
 
     def compute_targets(self, scene: Scene) -> Dict[str, torch.Tensor]:
@@ -136,6 +139,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
             num_trajectory_frames=int(4 // 0.5)
         )
         trajectory = torch.tensor(future_traj.poses, dtype=torch.float32)
+        trajectory_long = self._compute_long_trajectory(scene, trajectory)
         frame_idx = scene.scene_metadata.num_history_frames - 1
         annotations = scene.frames[frame_idx].annotations
         ego_pose = StateSE2(*scene.frames[frame_idx].ego_status.ego_pose)
@@ -145,10 +149,36 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
         return {
             "trajectory": trajectory,
+            "trajectory_long": trajectory_long,
             "agent_states": agent_states,
             "agent_labels": agent_labels,
             "bev_semantic_map": bev_semantic_map,
         }
+
+    def _compute_long_trajectory(self, scene: Scene, trajectory: torch.Tensor) -> torch.Tensor:
+        additional_poses = self._config.long_trajectory_additional_poses
+        if additional_poses <= 0:
+            return trajectory
+
+        num_poses = trajectory.shape[0]
+        try:
+            trajectory_long = scene.get_future_trajectory(
+                num_trajectory_frames=num_poses + additional_poses,
+            ).poses
+        except Exception:
+            return trajectory
+
+        x = np.arange(trajectory_long.shape[0], dtype=np.float32)
+        alpha = 2 * additional_poses / (num_poses * (num_poses + 1))
+        x_new = np.arange(num_poses, dtype=np.float32)
+        x_new = x_new + np.cumsum((x_new + 1) * alpha)
+
+        resampled_trajectory = []
+        for dim_idx in range(trajectory_long.shape[1]):
+            spline = CubicSpline(x, trajectory_long[:, dim_idx])
+            resampled_trajectory.append(spline(x_new))
+
+        return torch.tensor(np.stack(resampled_trajectory, axis=1), dtype=torch.float32)
 
     def _compute_agent_targets(self, annotations: Annotations) -> Tuple[torch.Tensor, torch.Tensor]:
         """

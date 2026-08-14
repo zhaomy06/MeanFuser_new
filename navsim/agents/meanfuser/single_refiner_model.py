@@ -72,9 +72,26 @@ class SingleRefinerModel(nn.Module):
 
         dtype = pred_delta_traj.dtype
         gt_delta_trajectory = diff_traj(targets["trajectory"].to(dtype))
+        normal_loss = F.l1_loss(pred_delta_traj, gt_delta_trajectory, reduction='none').mean(dim=(1, 2))
 
-        refiner_loss = self.loss_fn(pred_delta_traj, gt_delta_trajectory)
-        return refiner_loss
+        if "trajectory_long" not in targets or self._config.refine_long_target_prob <= 0:
+            return normal_loss.mean()
+
+        long_delta_trajectory = diff_traj(targets["trajectory_long"].to(dtype))
+        long_loss = F.l1_loss(pred_delta_traj, long_delta_trajectory, reduction='none').mean(dim=(1, 2))
+
+        if self.training:
+            use_long_target = torch.rand_like(normal_loss) < self._config.refine_long_target_prob
+        else:
+            target_idx = torch.arange(normal_loss.shape[0], device=normal_loss.device)
+            use_long_target = target_idx % 2 == 1
+
+        refiner_loss = torch.where(
+            use_long_target,
+            self._config.refine_long_loss_weight * long_loss,
+            normal_loss,
+        )
+        return refiner_loss.mean()
 
     def forward(self, outputs_dict, encoder_outputs):
         context_query = encoder_outputs.get('context_query', None)
