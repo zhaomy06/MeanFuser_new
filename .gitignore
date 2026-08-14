@@ -4,4 +4,8 @@ exp
 offical_checkpoints
 run_meanfuser_evaluation
 run_meanfuser_training
-scriptsGTRS/
+scripts
+GTRS/
+DiffusionDrive
+DiffRefiner：Coarse to Fine Trajectory Planning via Diffusion Refinement with Semantic Interaction for End to End Autonomous Driving.pdf
+DrivoR

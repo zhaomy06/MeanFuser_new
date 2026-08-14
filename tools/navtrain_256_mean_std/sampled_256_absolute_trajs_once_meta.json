@@ -1,0 +1,18 @@
+{
+  "input": "/data/zhaomy/code/MeanFuser/tools/navtrain_256_mean_std/navtrain_256_mean_std.pkl",
+  "seed": 0,
+  "sampled_diff_path": "/data/zhaomy/code/MeanFuser/tools/navtrain_256_mean_std/sampled_256_diff_space_once.npy",
+  "sampled_traj_path": "/data/zhaomy/code/MeanFuser/tools/navtrain_256_mean_std/sampled_256_absolute_trajs_once.npy",
+  "figure_path": "/data/zhaomy/code/MeanFuser/tools/navtrain_256_mean_std/sampled_256_absolute_trajs_once.png",
+  "sampled_diff_shape": [
+    256,
+    8,
+    4
+  ],
+  "sampled_traj_shape": [
+    256,
+    8,
+    3
+  ],
+  "absolute_coordinate_format": "[x, y, heading]"
+}

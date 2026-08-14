@@ -1,0 +1,25 @@
+{
+  "input": "/data/zhaomy/code/MeanFuser/tools/GTRS_dowmsample_256traj/gtrs_8192_downsampled_256_trajs.npy",
+  "output": "/data/zhaomy/code/MeanFuser/tools/navtrain_256_mean_std/navtrain_256_mean_std.pkl",
+  "cluster_trajs_shape": [
+    256,
+    8,
+    3
+  ],
+  "center_points_shape": [
+    256,
+    8,
+    4
+  ],
+  "center_std_shape": [
+    256,
+    8,
+    4
+  ],
+  "noise_std": [
+    0.05,
+    0.05,
+    0.01,
+    0.01
+  ]
+}

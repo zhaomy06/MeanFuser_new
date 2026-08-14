@@ -33,6 +33,7 @@ class MeanfuserConfig:
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
     num_proposals: int = 16  # Number of proposals for the mean flow model
     navtrain_mean_std_path: str = 'tools/navtrain_16_mean_std/navtrain_16_mean_std.pkl'
+    gaussian_mean_scale: float = 0.5
 
     use_mode_selection: bool = False  # Enable anchor mode selection head
     anchor_warmup_epochs: int = 25

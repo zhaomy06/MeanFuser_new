@@ -1,0 +1,11 @@
+{
+  "input": "/data/zhaomy/code/MeanFuser/tools/GTRS_dowmsample_256traj/gtrs_8192_downsampled_256_trajs.npy",
+  "figure_path": "/data/zhaomy/code/MeanFuser/tools/GTRS_dowmsample_256traj/gtrs_8192_downsampled_256_trajs.png",
+  "shape": [
+    256,
+    8,
+    3
+  ],
+  "coordinate_format": "[x, y, heading]",
+  "description": "Raw KMeans centers from GTRS 8192 vocabulary after 40-step to 8-step temporal downsampling."
+}

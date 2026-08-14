@@ -1,0 +1,25 @@
+{
+  "input": "/data/zhaomy/code/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl",
+  "seed": 0,
+  "raw_figure_path": "/data/zhaomy/code/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_anchor_raw_trajs.png",
+  "sampled_figure_path": "/data/zhaomy/code/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_anchor_sampled_absolute_trajs.png",
+  "cluster_trajs_shape": [
+    8,
+    8,
+    3
+  ],
+  "center_points_shape": [
+    8,
+    4
+  ],
+  "center_std_shape": [
+    8,
+    4
+  ],
+  "sampled_trajs_shape": [
+    8,
+    8,
+    3
+  ],
+  "coordinate_format": "[x, y, heading]"
+}

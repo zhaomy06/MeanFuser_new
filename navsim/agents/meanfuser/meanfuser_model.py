@@ -79,6 +79,16 @@ def compute_anchor_labels(trajectories, cluster_trajs):
     return dist.argmin(dim=-1)
 
 
+def compute_anchor_targets(trajectories, cluster_trajs, temperature):
+    dist = torch.norm(
+        trajectories[:, None, :, :] - cluster_trajs[None, :, :, :],
+        dim=-1,
+    ).mean(dim=-1)
+    anchor_label = dist.argmin(dim=-1)
+    soft_anchor_target = F.softmax(-dist / temperature, dim=-1)
+    return anchor_label, soft_anchor_target
+
+
 class MeanFlowHead(nn.Module):
     def __init__(
             self,
@@ -134,8 +144,29 @@ class MeanFlowHead(nn.Module):
             with open(self.config.navtrain_mean_std_path, 'rb') as f:
                 mean_std = pickle.load(f)
             self.cluster_trajs = nn.Parameter(mean_std['cluster_trajs'], requires_grad=False)
-            self.gaussian_mean = nn.Parameter(mean_std['center_points'], requires_grad=False) * 0.5
+            self.gaussian_mean = nn.Parameter(mean_std['center_points'], requires_grad=False) * self.config.gaussian_mean_scale
             self.gaussian_std = nn.Parameter(mean_std['center_std'], requires_grad=False)
+
+    def _sample_anchor_noise(self, anchor_index, device, dtype):
+        anchor_index = anchor_index.to(device)
+        mean = self.gaussian_mean.to(device)
+        std = self.gaussian_std.to(device)
+
+        if mean.dim() == 2:
+            e_mean = mean[anchor_index].unsqueeze(1).expand(-1, HORIZON, -1)
+        elif mean.dim() == 3:
+            e_mean = mean[anchor_index]
+        else:
+            raise ValueError(f"Unsupported gaussian_mean shape: {tuple(mean.shape)}")
+
+        if std.dim() == 2:
+            e_std = std[anchor_index].unsqueeze(1).expand_as(e_mean)
+        elif std.dim() == 3:
+            e_std = std[anchor_index]
+        else:
+            raise ValueError(f"Unsupported gaussian_std shape: {tuple(std.shape)}")
+
+        return (torch.randn_like(e_mean) * e_std + e_mean).to(dtype)
     
     def sample_time_steps(self, batch_size, device):
         """Sample time steps (r, t) according to the configured sampler"""
@@ -181,11 +212,7 @@ class MeanFlowHead(nn.Module):
             else:
                 cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)  # [1,num_proposals,8,4]
                 anchor_index = torch.norm(trajectories[:,None,] - cluster_centers, dim=-1).mean(dim=-1).argmin(dim=-1)
-            mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device)  # [1, num_proposals, 1, 4]
-            std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device)
-            size = (batch_size, mean.shape[1], HORIZON, ACTION_DIM_DELTA)
-            e = torch.randn(size, device=device) * std + mean  # [bs, num_proposals, 8, 4]
-            e = e.gather(1, anchor_index[:,None,None,None].expand(-1, 1,HORIZON, ACTION_DIM_DELTA)).squeeze(1).to(dtype)
+            e = self._sample_anchor_noise(anchor_index, device, dtype)
         else:
             raise ValueError(f"Unknown noise type: {self.config.noise_type}")
         
@@ -246,10 +273,7 @@ class MeanFlowHead(nn.Module):
             mean = self.gaussian_mean.to(device)
             std = self.gaussian_std.to(device)
             anchor_index = selected_anchor_index.to(device)
-            e_mean = mean[anchor_index].unsqueeze(1)
-            e_std = std[anchor_index].unsqueeze(1)
-            e = torch.randn((BS, HORIZON, ACTION_DIM_DELTA), device=device) * e_std + e_mean
-            e = e.to(dtype)
+            e = self._sample_anchor_noise(anchor_index, device, dtype)
 
             if self.config.num_sample_steps == 1:
                 r = torch.zeros(BS, device=device)
@@ -412,15 +436,31 @@ class MeanfuserModel(nn.Module):
         if self._mode_selection_head is not None and self._config.use_mode_selection:
             mode_logits = predictions.pop('mode_logits')
             cluster_trajs = self._meanflow_head.cluster_trajs.to(targets['trajectory'].device)
-            anchor_label = compute_anchor_labels(targets['trajectory'], cluster_trajs)
-            target_onehot = F.one_hot(anchor_label, mode_logits.shape[1]).float()
-            mode_loss = _sigmoid_focal_loss(mode_logits, target_onehot)
+            anchor_label, soft_anchor_target = compute_anchor_targets(
+                targets['trajectory'],
+                cluster_trajs,
+                self._config.mode_soft_label_temperature,
+            )
+            mode_loss = F.kl_div(
+                F.log_softmax(mode_logits, dim=-1),
+                soft_anchor_target.detach(),
+                reduction='batchmean',
+            )
 
             with torch.no_grad():
                 pred_anchor = mode_logits.detach().argmax(dim=-1)
                 mode_top1_acc = (pred_anchor == anchor_label).float().mean()
 
-            selected_anchor_index = anchor_label
+                warmup_epochs = self._config.anchor_warmup_epochs
+                switch_epochs = self._config.anchor_switch_epochs
+                if current_epoch < warmup_epochs:
+                    selected_anchor_index = anchor_label
+                elif current_epoch < switch_epochs:
+                    p_pred = (current_epoch - warmup_epochs) / max(switch_epochs - warmup_epochs, 1)
+                    use_pred = torch.rand_like(anchor_label.float()) < p_pred
+                    selected_anchor_index = torch.where(use_pred, pred_anchor, anchor_label)
+                else:
+                    selected_anchor_index = pred_anchor
 
         meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'], selected_anchor_index=selected_anchor_index)
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(encoder_output['bev_feature_upscale'], targets)
