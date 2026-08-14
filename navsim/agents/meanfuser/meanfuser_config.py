@@ -40,6 +40,14 @@ class MeanfuserConfig:
     mode_soft_label_temperature: float = 0.5
     use_single_refiner: bool = False  # Enable single trajectory refiner after meanflow
     refine_loss_weight: float = 2.0
+    use_transformer_coarse: bool = False  # Enable transformer coarse trajectory prior before meanflow
+    coarse_loss_weight: float = 4.0
+    coarse_noise_std_dx: float = 0.05
+    coarse_noise_std_dy: float = 0.05
+    coarse_noise_std_sin: float = 0.01
+    coarse_noise_std_cos: float = 0.01
+    coarse_decoder_layers: int = 2
+    detach_coarse_for_meanflow: bool = True
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder

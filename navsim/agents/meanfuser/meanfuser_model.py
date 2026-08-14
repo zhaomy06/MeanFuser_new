@@ -17,6 +17,7 @@ from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, Semantic
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
 from navsim.agents.meanfuser.arm_model import ARMModel
 from navsim.agents.meanfuser.single_refiner_model import SingleRefinerModel
+from navsim.agents.meanfuser.transformer_coarse_model import TransformerCoarseTrajectoryHead
 
 
 class ModeSelectionHead(nn.Module):
@@ -160,32 +161,18 @@ class MeanFlowHead(nn.Module):
         
         return r, t 
     
-    def forward(self, outputs, trajectories, selected_anchor_index=None):
+    def _meanflow_loss_from_noise(self, outputs, trajectories, noise):
         """
-        Compute MeanFlow loss for trajectory data (shape: [batch, num_points, features])
+        Compute MeanFlow loss from an explicit initial noise/coarse point in diff space.
         """
         batch_size = trajectories.shape[0]
         trajectories = trajectories.float()
         device = trajectories.device
-        dtype = trajectories.dtype
 
         x_t = diff_traj(trajectories)
-        
-        if self.config.noise_type == 'gaussian':
-            e = torch.randn_like(x_t) * self.config.noise_std
-        elif self.config.noise_type == 'multi_gaussian':
-            if selected_anchor_index is not None:
-                anchor_index = selected_anchor_index.to(device)
-            else:
-                cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)  # [1,num_proposals,8,4]
-                anchor_index = torch.norm(trajectories[:,None,] - cluster_centers, dim=-1).mean(dim=-1).argmin(dim=-1)
-            mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device)  # [1, num_proposals, 1, 4]
-            std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device)
-            size = (batch_size, mean.shape[1], HORIZON, ACTION_DIM_DELTA)
-            e = torch.randn(size, device=device) * std + mean  # [bs, num_proposals, 8, 4]
-            e = e.gather(1, anchor_index[:,None,None,None].expand(-1, 1,HORIZON, ACTION_DIM_DELTA)).squeeze(1).to(dtype)
-        else:
-            raise ValueError(f"Unknown noise type: {self.config.noise_type}")
+        e = noise.to(device=device, dtype=trajectories.dtype)
+        if e.shape != x_t.shape:
+            raise ValueError(f"noise shape {tuple(e.shape)} must match diff trajectory shape {tuple(x_t.shape)}")
         
         # conditions
         bev_query = outputs['bev_query'].contiguous()
@@ -226,6 +213,76 @@ class MeanFlowHead(nn.Module):
         meanflow_loss = F.l1_loss(v_pred, v_hat)
         
         return meanflow_loss
+
+    def forward_from_noise(self, outputs, trajectories, noise):
+        return self._meanflow_loss_from_noise(outputs, trajectories, noise)
+
+    def forward(self, outputs, trajectories, selected_anchor_index=None):
+        """
+        Compute MeanFlow loss for trajectory data (shape: [batch, num_points, features])
+        """
+        batch_size = trajectories.shape[0]
+        trajectories = trajectories.float()
+        device = trajectories.device
+        dtype = trajectories.dtype
+
+        x_t = diff_traj(trajectories)
+        
+        if self.config.noise_type == 'gaussian':
+            e = torch.randn_like(x_t) * self.config.noise_std
+        elif self.config.noise_type == 'multi_gaussian':
+            if selected_anchor_index is not None:
+                anchor_index = selected_anchor_index.to(device)
+            else:
+                cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)  # [1,num_proposals,8,4]
+                anchor_index = torch.norm(trajectories[:,None,] - cluster_centers, dim=-1).mean(dim=-1).argmin(dim=-1)
+            mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device)  # [1, num_proposals, 1, 4]
+            std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device)
+            size = (batch_size, mean.shape[1], HORIZON, ACTION_DIM_DELTA)
+            e = torch.randn(size, device=device) * std + mean  # [bs, num_proposals, 8, 4]
+            e = e.gather(1, anchor_index[:,None,None,None].expand(-1, 1,HORIZON, ACTION_DIM_DELTA)).squeeze(1).to(dtype)
+        else:
+            raise ValueError(f"Unknown noise type: {self.config.noise_type}")
+        
+        return self._meanflow_loss_from_noise(outputs, trajectories, e)
+
+    @torch.no_grad()
+    def sample_from_noise(self, encoder_output, noise):
+        result = {}
+
+        bev_query = encoder_output['bev_query']
+        context_query = encoder_output.get('context_query', None) 
+        device = bev_query.device
+        dtype = bev_query.dtype
+
+        BS = bev_query.shape[0]
+        e = noise.to(device=device, dtype=dtype)
+        if e.shape != (BS, HORIZON, ACTION_DIM_DELTA):
+            raise ValueError(f"noise shape {tuple(e.shape)} must be {(BS, HORIZON, ACTION_DIM_DELTA)}")
+
+        if self.config.num_sample_steps == 1:
+            r = torch.zeros(BS, device=device)
+            t = torch.ones(BS, device=device)
+            u = self.model(e, r, t, bev_query, context_query, training=False)
+            x0 = e - u
+        elif self.config.num_sample_steps > 1:
+            z = e
+            time_steps = torch.linspace(1, 0, self.config.num_sample_steps + 1, device=device)
+            for i in range(self.config.num_sample_steps):
+                t_cur = time_steps[i]
+                t_next = time_steps[i + 1]
+                t = torch.full((BS,), t_cur, device=device)
+                r = torch.full((BS,), t_next, device=device)
+                u = self.model(z, r, t, bev_query, context_query, training=False)
+                z = z - (t_cur - t_next) * u
+            x0 = z
+        else:
+            raise ValueError(f"Unsupported number of sample steps: {self.config.num_sample_steps}")
+
+        traj = cumsum_traj(x0)
+        result['pred_diff_traj'] = x0.view(BS, 1, HORIZON, -1)
+        result['pred_trajectorys'] = traj.view(BS, 1, HORIZON, ACTION_DIM_ORI)
+        return result
     
     @torch.no_grad()
     def sample(self, encoder_output, gt_trajectorys=None, selected_anchor_index=None):
@@ -352,6 +409,10 @@ class MeanfuserModel(nn.Module):
             self._single_refiner = SingleRefinerModel(config)
         else:
             self._single_refiner = None
+        if config.use_transformer_coarse:
+            self._transformer_coarse_head = TransformerCoarseTrajectoryHead(config)
+        else:
+            self._transformer_coarse_head = None
         if config.noise_type == 'multi_gaussian':
             num_anchors = self._meanflow_head.gaussian_mean.shape[0]
             self._mode_selection_head = ModeSelectionHead(config, num_anchors)
@@ -442,21 +503,43 @@ class MeanfuserModel(nn.Module):
                 else:
                     selected_anchor_index = pred_anchor
 
-        meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'], selected_anchor_index=selected_anchor_index)
+        coarse_loss = None
+        coarse_output = None
+        if self._transformer_coarse_head is not None and self._config.use_transformer_coarse:
+            coarse_output = predictions.pop('coarse_output')
+            coarse_loss = self._transformer_coarse_head.get_coarse_loss(coarse_output, targets)
+            coarse_noise_std = torch.tensor(
+                [
+                    self._config.coarse_noise_std_dx,
+                    self._config.coarse_noise_std_dy,
+                    self._config.coarse_noise_std_sin,
+                    self._config.coarse_noise_std_cos,
+                ],
+                dtype=coarse_output['coarse_diff_traj'].dtype,
+                device=coarse_output['coarse_diff_traj'].device,
+            ).view(1, 1, ACTION_DIM_DELTA)
+            coarse_for_meanflow = coarse_output['coarse_diff_traj'].detach() if self._config.detach_coarse_for_meanflow else coarse_output['coarse_diff_traj']
+            meanflow_noise = coarse_for_meanflow + torch.randn_like(coarse_for_meanflow) * coarse_noise_std
+            meanflow_loss = self._meanflow_head.forward_from_noise(encoder_output, targets['trajectory'], meanflow_noise)
+        else:
+            meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'], selected_anchor_index=selected_anchor_index)
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(encoder_output['bev_feature_upscale'], targets)
 
         loss = self._config.meanflow_loss_weight * meanflow_loss \
                + self._config.mode_selection_weight * mode_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
 
+        if coarse_loss is not None:
+            loss = loss + self._config.coarse_loss_weight * coarse_loss
+
         arm_loss = None
-        if self._single_refiner is not None and self._config.use_single_refiner and selected_anchor_index is not None:
+        if coarse_output is None and self._single_refiner is not None and self._config.use_single_refiner and selected_anchor_index is not None:
             # 训练: schedule-selected anchor -> MeanFlow -> Refiner
             coarse = self._meanflow_head.sample(encoder_output, targets['trajectory'], selected_anchor_index=selected_anchor_index)
             refiner_output = self._single_refiner(coarse, encoder_output)
             refine_loss = self._single_refiner.get_refiner_loss(refiner_output, targets)
             loss = loss + self._config.refine_loss_weight * refine_loss
-        elif not (self._mode_selection_head is not None and self._config.use_mode_selection):
+        elif coarse_output is None and not (self._mode_selection_head is not None and self._config.use_mode_selection):
             arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
             loss = loss + self._config.arm_loss_weight * arm_loss
         
@@ -467,6 +550,7 @@ class MeanfuserModel(nn.Module):
             "mode_loss": self._config.mode_selection_weight * mode_loss,
             "mode_top1_acc": mode_top1_acc,
             "bev_semantic_loss": self._config.bev_semantic_loss_weight * bev_semantic_loss,
+            "coarse_loss": self._config.coarse_loss_weight * coarse_loss if coarse_loss is not None else None,
             "refine_loss": self._config.refine_loss_weight * refine_loss if (self._single_refiner is not None and self._config.use_single_refiner and selected_anchor_index is not None) else None,
         })
 
@@ -484,6 +568,27 @@ class MeanfuserModel(nn.Module):
             mode_logits = self._mode_selection_head(encoder_output)
             results['mode_logits'] = mode_logits
             selected_anchor_index = mode_logits.argmax(dim=-1)
+
+        if self._transformer_coarse_head is not None and self._config.use_transformer_coarse:
+            coarse_output = self._transformer_coarse_head(encoder_output)
+            results['coarse_output'] = coarse_output
+            results.update(coarse_output)
+
+            coarse_noise_std = torch.tensor(
+                [
+                    self._config.coarse_noise_std_dx,
+                    self._config.coarse_noise_std_dy,
+                    self._config.coarse_noise_std_sin,
+                    self._config.coarse_noise_std_cos,
+                ],
+                dtype=coarse_output['coarse_diff_traj'].dtype,
+                device=coarse_output['coarse_diff_traj'].device,
+            ).view(1, 1, ACTION_DIM_DELTA)
+            meanflow_noise = coarse_output['coarse_diff_traj'] + torch.randn_like(coarse_output['coarse_diff_traj']) * coarse_noise_std
+            trajectorys = self._meanflow_head.sample_from_noise(encoder_output, meanflow_noise)
+            results.update(trajectorys)
+            results['trajectory'] = trajectorys['pred_trajectorys'].squeeze(1)
+            return results
 
         # Multi-modal Sample
         trajectorys = self._meanflow_head.sample(
