@@ -1,0 +1,33 @@
+{
+  "input": "/data/zhaomy/code/MeanFuser/GTRS/traj_final/8192.npy",
+  "output": "/data/zhaomy/code/MeanFuser/tools/GTRS_dowmsample_256traj/gtrs_8192_downsampled_256_trajs.npy",
+  "input_shape": [
+    8192,
+    40,
+    3
+  ],
+  "sampled_shape": [
+    8192,
+    8,
+    3
+  ],
+  "output_shape": [
+    256,
+    8,
+    3
+  ],
+  "indices": [
+    4,
+    9,
+    14,
+    19,
+    24,
+    29,
+    34,
+    39
+  ],
+  "vocab_size": 256,
+  "seed": 0,
+  "n_init": 10,
+  "inertia": 19224.376953125
+}
