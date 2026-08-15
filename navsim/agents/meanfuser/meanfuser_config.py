@@ -33,6 +33,7 @@ class MeanfuserConfig:
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
     num_proposals: int = 16  # Number of proposals for the mean flow model
     navtrain_mean_std_path: str = 'tools/navtrain_16_mean_std/navtrain_16_mean_std.pkl'
+    gaussian_mean_scale: float = 0.5
 
     use_mode_selection: bool = False  # Enable anchor mode selection head
     anchor_warmup_epochs: int = 25
@@ -48,6 +49,8 @@ class MeanfuserConfig:
     coarse_noise_std_cos: float = 0.01
     coarse_decoder_layers: int = 2
     detach_coarse_for_meanflow: bool = True
+    use_transformer_coarse_condition_cat: bool = False
+    coarse_condition_max_tokens: int = 1200
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
