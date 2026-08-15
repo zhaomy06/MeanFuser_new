@@ -48,6 +48,7 @@ class MeanfuserConfig:
     coarse_noise_std_cos: float = 0.01
     coarse_decoder_layers: int = 2
     detach_coarse_for_meanflow: bool = True
+    use_coarse_noise_in_inference: bool = True
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
