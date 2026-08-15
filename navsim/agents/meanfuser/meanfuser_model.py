@@ -574,17 +574,19 @@ class MeanfuserModel(nn.Module):
             results['coarse_output'] = coarse_output
             results.update(coarse_output)
 
-            coarse_noise_std = torch.tensor(
-                [
-                    self._config.coarse_noise_std_dx,
-                    self._config.coarse_noise_std_dy,
-                    self._config.coarse_noise_std_sin,
-                    self._config.coarse_noise_std_cos,
-                ],
-                dtype=coarse_output['coarse_diff_traj'].dtype,
-                device=coarse_output['coarse_diff_traj'].device,
-            ).view(1, 1, ACTION_DIM_DELTA)
-            meanflow_noise = coarse_output['coarse_diff_traj'] + torch.randn_like(coarse_output['coarse_diff_traj']) * coarse_noise_std
+            meanflow_noise = coarse_output['coarse_diff_traj']
+            if self._config.use_coarse_noise_in_inference:
+                coarse_noise_std = torch.tensor(
+                    [
+                        self._config.coarse_noise_std_dx,
+                        self._config.coarse_noise_std_dy,
+                        self._config.coarse_noise_std_sin,
+                        self._config.coarse_noise_std_cos,
+                    ],
+                    dtype=coarse_output['coarse_diff_traj'].dtype,
+                    device=coarse_output['coarse_diff_traj'].device,
+                ).view(1, 1, ACTION_DIM_DELTA)
+                meanflow_noise = meanflow_noise + torch.randn_like(meanflow_noise) * coarse_noise_std
             trajectorys = self._meanflow_head.sample_from_noise(encoder_output, meanflow_noise)
             results.update(trajectorys)
             results['trajectory'] = trajectorys['pred_trajectorys'].squeeze(1)

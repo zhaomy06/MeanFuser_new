@@ -49,6 +49,7 @@ class MeanfuserConfig:
     coarse_noise_std_cos: float = 0.01
     coarse_decoder_layers: int = 2
     detach_coarse_for_meanflow: bool = True
+    use_coarse_noise_in_inference: bool = True
     use_transformer_coarse_condition_cat: bool = False
     coarse_condition_max_tokens: int = 1200
 
