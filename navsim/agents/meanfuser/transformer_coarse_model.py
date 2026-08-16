@@ -30,7 +30,9 @@ class TransformerCoarseTrajectoryHead(nn.Module):
         self.context_decoder = nn.TransformerDecoder(context_decoder_layer, config.coarse_decoder_layers)
 
         self._use_condition_cat = getattr(config, "use_transformer_coarse_condition_cat", False)
-        if self._use_condition_cat:
+        self._use_status_query_in_transformer_query = getattr(config, "use_transformer_coarse_status_query_in_transformer_query", False)
+        self._use_condition_decoder = self._use_condition_cat or self._use_status_query_in_transformer_query
+        if self._use_condition_decoder:
             condition_decoder_layer = nn.TransformerDecoderLayer(
                 d_model=config.tf_d_model,
                 nhead=config.tf_num_head,
@@ -55,7 +57,7 @@ class TransformerCoarseTrajectoryHead(nn.Module):
         self.loss_fn = nn.L1Loss(reduction="mean")
 
         self.apply(self._init_weights)
-        if self._use_condition_cat:
+        if self._use_condition_decoder:
             nn.init.normal_(self.cond_pos_emb, mean=0.0, std=0.02)
             nn.init.normal_(self.pos_emb, mean=0.0, std=0.02)
 
@@ -84,9 +86,13 @@ class TransformerCoarseTrajectoryHead(nn.Module):
 
     def forward(self, encoder_outputs):
         query = encoder_outputs["trajectory_query"]
-        if self._use_condition_cat:
+        if self._use_condition_decoder:
             query = query + self.pos_emb[:, : query.shape[1], :]
-            cond_embeddings = [encoder_outputs["status_query"], encoder_outputs["bev_query"]]
+            if self._use_status_query_in_transformer_query:
+                query = query + self.status_proj(encoder_outputs["status_query"])
+                cond_embeddings = [encoder_outputs["bev_query"]]
+            else:
+                cond_embeddings = [encoder_outputs["status_query"], encoder_outputs["bev_query"]]
 
             context_query = encoder_outputs.get("context_query", None)
             if context_query is not None:
