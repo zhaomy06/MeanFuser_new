@@ -52,6 +52,7 @@ class MeanfuserConfig:
     use_coarse_noise_in_inference: bool = True
     use_transformer_coarse_condition_cat: bool = False
     use_transformer_coarse_status_query_in_transformer_query: bool = False
+    use_transformer_coarse_status_film_modulation: bool = False
     coarse_condition_max_tokens: int = 1200
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder

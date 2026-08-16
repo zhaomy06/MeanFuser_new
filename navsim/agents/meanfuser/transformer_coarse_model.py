@@ -31,7 +31,10 @@ class TransformerCoarseTrajectoryHead(nn.Module):
 
         self._use_condition_cat = getattr(config, "use_transformer_coarse_condition_cat", False)
         self._use_status_query_in_transformer_query = getattr(config, "use_transformer_coarse_status_query_in_transformer_query", False)
-        self._use_condition_decoder = self._use_condition_cat or self._use_status_query_in_transformer_query
+        self._use_status_film_modulation = getattr(config, "use_transformer_coarse_status_film_modulation", False)
+        self._use_condition_decoder = (
+            self._use_condition_cat or self._use_status_query_in_transformer_query or self._use_status_film_modulation
+        )
         if self._use_condition_decoder:
             condition_decoder_layer = nn.TransformerDecoderLayer(
                 d_model=config.tf_d_model,
@@ -46,6 +49,8 @@ class TransformerCoarseTrajectoryHead(nn.Module):
             self.pos_emb = nn.Parameter(torch.zeros(1, 1, config.tf_d_model))
 
         self.status_proj = nn.Linear(config.tf_d_model, config.tf_d_model, bias=False)
+        if self._use_status_film_modulation:
+            self.status_film = nn.Linear(config.tf_d_model, 2 * config.tf_d_model)
         self.norm = nn.LayerNorm(config.tf_d_model)
         self.trajectory_recon = nn.Sequential(
             nn.Linear(config.tf_d_model, config.tf_d_model, bias=False),
@@ -88,7 +93,11 @@ class TransformerCoarseTrajectoryHead(nn.Module):
         query = encoder_outputs["trajectory_query"]
         if self._use_condition_decoder:
             query = query + self.pos_emb[:, : query.shape[1], :]
-            if self._use_status_query_in_transformer_query:
+            if self._use_status_film_modulation:
+                gamma, beta = self.status_film(encoder_outputs["status_query"]).chunk(2, dim=-1)
+                query = query * (1.0 + gamma) + beta
+                cond_embeddings = [encoder_outputs["bev_query"]]
+            elif self._use_status_query_in_transformer_query:
                 query = query + self.status_proj(encoder_outputs["status_query"])
                 cond_embeddings = [encoder_outputs["bev_query"]]
             else:
