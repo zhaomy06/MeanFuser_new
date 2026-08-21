@@ -9,7 +9,11 @@ from enum import IntEnum
 from typing import Any, Dict, List, Tuple
 
 from nuplan.common.actor_state.oriented_box import OrientedBox
-from nuplan.common.actor_state.state_representation import StateSE2, TimePoint, StateVector2D
+from nuplan.common.actor_state.state_representation import (
+    StateSE2,
+    TimePoint,
+    StateVector2D,
+)
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.maps.abstract_map import AbstractMap, SemanticMapLayer, MapObject
 from navsim.common.dataclasses import AgentInput, Scene, Annotations
@@ -35,21 +39,33 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
     def compute_features(self, agent_input: AgentInput) -> Dict[str, torch.Tensor]:
         """Inherited, see superclass."""
         features = {}
+        # lidar_feature [1, 256, 256]，当前最佳实验 latent=True，模型 forward 中不会使用真实 LiDAR 输入。
         features["lidar_feature"] = self._get_lidar_feature(agent_input)
+        # camera_feature list 长度 seq_len=1，每个元素 [3, 256, 1024]，由三相机拼接图得到。
         features["camera_feature"] = self._get_camera_feature(agent_input)
 
         ego_status_list = []
         for i in range(self._config.num_ego_status):
             idx = -(i + 1)
+            # ego_status [8] = driving_command(4) + ego_velocity(2) + ego_acceleration(2)。
             ego_status = torch.concatenate(
                 [
-                    torch.tensor(agent_input.ego_statuses[idx].driving_command, dtype=torch.float32),
-                    torch.tensor(agent_input.ego_statuses[idx].ego_velocity, dtype=torch.float32),
-                    torch.tensor(agent_input.ego_statuses[idx].ego_acceleration, dtype=torch.float32)
+                    torch.tensor(
+                        agent_input.ego_statuses[idx].driving_command,
+                        dtype=torch.float32,
+                    ),
+                    torch.tensor(
+                        agent_input.ego_statuses[idx].ego_velocity, dtype=torch.float32
+                    ),
+                    torch.tensor(
+                        agent_input.ego_statuses[idx].ego_acceleration,
+                        dtype=torch.float32,
+                    ),
                 ],
             )
             ego_status_list.append(ego_status)
 
+        # status_feature list 长度 num_ego_status=1；collate 后模型中取最近一帧为 [B, 8]。
         features["status_feature"] = ego_status_list
         return features
 
@@ -61,17 +77,24 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
         """
         seq_len = self._config.seq_len
         cameras = agent_input.cameras[-seq_len:]
-        assert (len(cameras) == seq_len)
+        assert len(cameras) == seq_len
         image_list = []
         for camera in cameras:
             image = camera.cam_l0.image
             if image is not None and image.size > 0 and np.any(image):
+                # l0/r0 裁掉两侧，f0 只裁上下；三张图统一前视拼接。
                 l0 = camera.cam_l0.image[28:-28, 416:-416]
                 f0 = camera.cam_f0.image[28:-28]
                 r0 = camera.cam_r0.image[28:-28, 416:-416]
                 # stitch l0, f0, r0 images
+                # stitched_image [H, W_l0+W_f0+W_r0, 3]，包含左前/正前/右前三相机信息。
                 stitched_image = np.concatenate([l0, f0, r0], axis=1)  # 1024*4096*3
-                resized_image = cv2.resize(stitched_image, (self._config.camera_width, self._config.camera_height))
+                # resized_image [256, 1024, 3]，对齐 MeanfuserConfig.camera_height/width。
+                resized_image = cv2.resize(
+                    stitched_image,
+                    (self._config.camera_width, self._config.camera_height),
+                )
+                # tensor_image [3, 256, 1024]，ToTensor 后进入 image backbone。
                 tensor_image = transforms.ToTensor()(resized_image)
                 image_list.append(tensor_image)
             else:
@@ -87,6 +110,7 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
         """
 
         # only consider (x,y,z) & swap axes for (N,3) numpy array
+        # lidar_pc [N, 3]，真实 LiDAR 点云的 xyz；当前最佳实验模型 forward 不消费该特征。
         lidar_pc = agent_input.lidars[-1].lidar_pc[LidarIndex.POSITION].T
 
         # NOTE: Code from
@@ -96,15 +120,22 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
             xbins = np.linspace(
                 self._config.lidar_min_x,
                 self._config.lidar_max_x,
-                (self._config.lidar_max_x - self._config.lidar_min_x) * int(self._config.pixels_per_meter) + 1,
+                (self._config.lidar_max_x - self._config.lidar_min_x)
+                * int(self._config.pixels_per_meter)
+                + 1,
             )
             ybins = np.linspace(
                 self._config.lidar_min_y,
                 self._config.lidar_max_y,
-                (self._config.lidar_max_y - self._config.lidar_min_y) * int(self._config.pixels_per_meter) + 1,
+                (self._config.lidar_max_y - self._config.lidar_min_y)
+                * int(self._config.pixels_per_meter)
+                + 1,
             )
+            # hist [256, 256]，把点云 xy 投影到 BEV histogram。
             hist = np.histogramdd(point_cloud[:, :2], bins=(xbins, ybins))[0]
-            hist[hist > self._config.hist_max_per_pixel] = self._config.hist_max_per_pixel
+            hist[hist > self._config.hist_max_per_pixel] = (
+                self._config.hist_max_per_pixel
+            )
             overhead_splat = hist / self._config.hist_max_per_pixel
             return overhead_splat
 
@@ -112,15 +143,19 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
         lidar_pc = lidar_pc[lidar_pc[..., 2] < self._config.max_height_lidar]
         below = lidar_pc[lidar_pc[..., 2] <= self._config.lidar_split_height]
         above = lidar_pc[lidar_pc[..., 2] > self._config.lidar_split_height]
+        # above_features [256, 256]，只使用 z > lidar_split_height 的点。
         above_features = splat_points(above)
         if self._config.use_ground_plane:
             below_features = splat_points(below)
             features = np.stack([below_features, above_features], axis=-1)
         else:
+            # features [256, 256, 1]，当前 use_ground_plane=False。
             features = np.stack([above_features], axis=-1)
+        # features [256, 256, 1] -> [1, 256, 256]。
         features = np.transpose(features, (2, 0, 1)).astype(np.float32)
 
         return torch.tensor(features)
+
 
 class MFTargetBuilder(AbstractTargetBuilder):
     def __init__(self, config: MeanfuserConfig):
@@ -132,16 +167,20 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
     def compute_targets(self, scene: Scene) -> Dict[str, torch.Tensor]:
         """Inherited, see superclass."""
-        future_traj = scene.get_future_trajectory(
-            num_trajectory_frames=int(4 // 0.5)
-        )
+        # future_traj 包含 4s/0.5s=8 个未来轨迹点。
+        future_traj = scene.get_future_trajectory(num_trajectory_frames=int(4 // 0.5))
+        # trajectory [8, 3] = x/y/heading；collate 后为 [B, 8, 3]。
         trajectory = torch.tensor(future_traj.poses, dtype=torch.float32)
         frame_idx = scene.scene_metadata.num_history_frames - 1
         annotations = scene.frames[frame_idx].annotations
         ego_pose = StateSE2(*scene.frames[frame_idx].ego_status.ego_pose)
 
+        # agent_states [30, 5]、agent_labels [30]，当前最佳实验 forward 不用 ARM/mode 分支，但 target 仍构造。
         agent_states, agent_labels = self._compute_agent_targets(annotations)
-        bev_semantic_map = self._compute_bev_semantic_map(annotations, scene.map_api, ego_pose)
+        # bev_semantic_map [128, 256]，给 BEV semantic auxiliary loss 使用。
+        bev_semantic_map = self._compute_bev_semantic_map(
+            annotations, scene.map_api, ego_pose
+        )
 
         return {
             "trajectory": trajectory,
@@ -150,7 +189,9 @@ class MFTargetBuilder(AbstractTargetBuilder):
             "bev_semantic_map": bev_semantic_map,
         }
 
-    def _compute_agent_targets(self, annotations: Annotations) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _compute_agent_targets(
+        self, annotations: Annotations
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Extracts 2D agent bounding boxes in ego coordinates
         :param annotations: annotation dataclass
@@ -162,7 +203,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
         def _xy_in_lidar(x: float, y: float, config: MeanfuserConfig) -> bool:
             return (config.lidar_min_x <= x <= config.lidar_max_x) and (
-                    config.lidar_min_y <= y <= config.lidar_max_y
+                config.lidar_min_y <= y <= config.lidar_max_y
             )
 
         for box, name in zip(annotations.boxes, annotations.names):
@@ -176,17 +217,24 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
             if name == "vehicle" and _xy_in_lidar(box_x, box_y, self._config):
                 agent_states_list.append(
-                    np.array([box_x, box_y, box_heading, box_length, box_width], dtype=np.float32)
+                    np.array(
+                        [box_x, box_y, box_heading, box_length, box_width],
+                        dtype=np.float32,
+                    )
                 )
 
         agents_states_arr = np.array(agent_states_list)
 
         # filter num_instances nearest
-        agent_states = np.zeros((max_agents, BoundingBox2DIndex.size()), dtype=np.float32)
+        agent_states = np.zeros(
+            (max_agents, BoundingBox2DIndex.size()), dtype=np.float32
+        )
         agent_labels = np.zeros(max_agents, dtype=bool)
 
         if len(agents_states_arr) > 0:
-            distances = np.linalg.norm(agents_states_arr[..., BoundingBox2DIndex.POINT], axis=-1)
+            distances = np.linalg.norm(
+                agents_states_arr[..., BoundingBox2DIndex.POINT], axis=-1
+            )
             argsort = np.argsort(distances)[:max_agents]
 
             # filter detections
@@ -197,7 +245,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
         return torch.tensor(agent_states), torch.tensor(agent_labels)
 
     def _compute_bev_semantic_map(
-            self, annotations: Annotations, map_api: AbstractMap, ego_pose: StateSE2
+        self, annotations: Annotations, map_api: AbstractMap, ego_pose: StateSE2
     ) -> torch.Tensor:
         """
         Creates sematic map in BEV
@@ -212,7 +260,9 @@ class MFTargetBuilder(AbstractTargetBuilder):
             if entity_type == "polygon":
                 entity_mask = self._compute_map_polygon_mask(map_api, ego_pose, layers)
             elif entity_type == "linestring":
-                entity_mask = self._compute_map_linestring_mask(map_api, ego_pose, layers)
+                entity_mask = self._compute_map_linestring_mask(
+                    map_api, ego_pose, layers
+                )
             else:
                 entity_mask = self._compute_box_mask(annotations, layers)
             bev_semantic_map[entity_mask] = label
@@ -234,8 +284,12 @@ class MFTargetBuilder(AbstractTargetBuilder):
         xoff = -origin.x
         yoff = -origin.y
 
-        translated_geometry = affinity.affine_transform(geometry, [1, 0, 0, 1, xoff, yoff])
-        rotated_geometry = affinity.affine_transform(translated_geometry, [a, b, d, e, 0, 0])
+        translated_geometry = affinity.affine_transform(
+            geometry, [1, 0, 0, 1, xoff, yoff]
+        )
+        rotated_geometry = affinity.affine_transform(
+            translated_geometry, [a, b, d, e, 0, 0]
+        )
 
         return rotated_geometry
 
@@ -253,7 +307,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
         return coords_idcs.astype(np.int32)
 
     def _compute_map_polygon_mask(
-            self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
+        self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
     ) -> npt.NDArray[np.bool_]:
         """
         Compute binary mask given a map layer class
@@ -266,10 +320,14 @@ class MFTargetBuilder(AbstractTargetBuilder):
         map_object_dict = map_api.get_proximal_map_objects(
             point=ego_pose.point, radius=self._config.bev_radius, layers=layers
         )
-        map_polygon_mask = np.zeros(self._config.bev_semantic_frame[::-1], dtype=np.uint8)
+        map_polygon_mask = np.zeros(
+            self._config.bev_semantic_frame[::-1], dtype=np.uint8
+        )
         for layer in layers:
             for map_object in map_object_dict[layer]:
-                polygon: Polygon = self._geometry_local_coords(map_object.polygon, ego_pose)
+                polygon: Polygon = self._geometry_local_coords(
+                    map_object.polygon, ego_pose
+                )
                 exterior = np.array(polygon.exterior.coords).reshape((-1, 1, 2))
                 exterior = self._coords_to_pixel(exterior)
                 cv2.fillPoly(map_polygon_mask, [exterior], color=255)
@@ -278,7 +336,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
         return map_polygon_mask > 0
 
     def _compute_map_linestring_mask(
-            self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
+        self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
     ) -> npt.NDArray[np.bool_]:
         """
         Compute binary of linestring given a map layer class
@@ -290,7 +348,9 @@ class MFTargetBuilder(AbstractTargetBuilder):
         map_object_dict = map_api.get_proximal_map_objects(
             point=ego_pose.point, radius=self._config.bev_radius, layers=layers
         )
-        map_linestring_mask = np.zeros(self._config.bev_semantic_frame[::-1], dtype=np.uint8)
+        map_linestring_mask = np.zeros(
+            self._config.bev_semantic_frame[::-1], dtype=np.uint8
+        )
         for layer in layers:
             for map_object in map_object_dict[layer]:
                 linestring: LineString = self._geometry_local_coords(
@@ -298,13 +358,19 @@ class MFTargetBuilder(AbstractTargetBuilder):
                 )
                 points = np.array(linestring.coords).reshape((-1, 1, 2))
                 points = self._coords_to_pixel(points)
-                cv2.polylines(map_linestring_mask, [points], isClosed=False, color=255, thickness=2)
+                cv2.polylines(
+                    map_linestring_mask,
+                    [points],
+                    isClosed=False,
+                    color=255,
+                    thickness=2,
+                )
         # OpenCV has origin on top-left corner
         map_linestring_mask = np.rot90(map_linestring_mask)[::-1]
         return map_linestring_mask > 0
 
     def _compute_box_mask(
-            self, annotations: Annotations, layers: TrackedObjectType
+        self, annotations: Annotations, layers: TrackedObjectType
     ) -> npt.NDArray[np.bool_]:
         """
         Compute binary of bounding boxes in BEV space
@@ -312,15 +378,25 @@ class MFTargetBuilder(AbstractTargetBuilder):
         :param layers: bounding box labels to include
         :return: binary mask as numpy array
         """
-        box_polygon_mask = np.zeros(self._config.bev_semantic_frame[::-1], dtype=np.uint8)
+        box_polygon_mask = np.zeros(
+            self._config.bev_semantic_frame[::-1], dtype=np.uint8
+        )
         for name_value, box_value in zip(annotations.names, annotations.boxes):
             agent_type = tracked_object_types[name_value]
             if agent_type in layers:
                 # box_value = (x, y, z, length, width, height, yaw)
                 x, y, heading = box_value[0], box_value[1], box_value[-1]
-                box_length, box_width, box_height = box_value[3], box_value[4], box_value[5]
-                agent_box = OrientedBox(StateSE2(x, y, heading), box_length, box_width, box_height)
-                exterior = np.array(agent_box.geometry.exterior.coords).reshape((-1, 1, 2))
+                box_length, box_width, box_height = (
+                    box_value[3],
+                    box_value[4],
+                    box_value[5],
+                )
+                agent_box = OrientedBox(
+                    StateSE2(x, y, heading), box_length, box_width, box_height
+                )
+                exterior = np.array(agent_box.geometry.exterior.coords).reshape(
+                    (-1, 1, 2)
+                )
                 exterior = self._coords_to_pixel(exterior)
                 cv2.fillPoly(box_polygon_mask, [exterior], color=255)
         # OpenCV has origin on top-left corner
@@ -329,7 +405,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
     @staticmethod
     def _query_map_objects(
-            self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
+        self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
     ) -> List[MapObject]:
         """
         Queries map objects
