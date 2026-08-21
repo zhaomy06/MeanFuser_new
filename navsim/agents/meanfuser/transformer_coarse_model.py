@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import (
@@ -9,6 +8,98 @@ from navsim.agents.meanfuser.utils import (
     cumsum_traj,
     diff_traj,
 )
+
+
+def modulate(x, shift, scale):
+    return x * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+
+
+class AdaLNCoarseDecoderLayer(nn.Module):
+    def __init__(self, config: MeanfuserConfig):
+        super().__init__()
+        dim = config.tf_d_model
+
+        self.norm1 = nn.LayerNorm(dim)
+        self.self_attn = nn.MultiheadAttention(
+            dim,
+            config.tf_num_head,
+            dropout=config.tf_dropout,
+            batch_first=True,
+        )
+        self.norm2 = nn.LayerNorm(dim)
+        self.cross_attn = nn.MultiheadAttention(
+            dim,
+            config.tf_num_head,
+            dropout=config.tf_dropout,
+            batch_first=True,
+        )
+        self.norm3 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, config.tf_d_ffn),
+            nn.GELU(approximate="tanh"),
+            nn.Dropout(config.tf_dropout),
+            nn.Linear(config.tf_d_ffn, dim),
+            nn.Dropout(config.tf_dropout),
+        )
+        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(dim, 9 * dim, bias=True),
+        )
+
+    def reset_adaln_zero(self):
+        nn.init.zeros_(self.adaLN_modulation[-1].weight)
+        nn.init.zeros_(self.adaLN_modulation[-1].bias)
+
+    def forward(self, query, memory, condition):
+        (
+            shift_msa,
+            scale_msa,
+            gate_msa,
+            shift_ca,
+            scale_ca,
+            gate_ca,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+        ) = self.adaLN_modulation(condition).chunk(9, dim=-1)
+
+        x = modulate(self.norm1(query), shift_msa, scale_msa)
+        query = query + gate_msa.unsqueeze(1) * self.self_attn(
+            x,
+            x,
+            x,
+            need_weights=False,
+        )[0]
+
+        x = modulate(self.norm2(query), shift_ca, scale_ca)
+        query = query + gate_ca.unsqueeze(1) * self.cross_attn(
+            x,
+            memory,
+            memory,
+            need_weights=False,
+        )[0]
+
+        x = modulate(self.norm3(query), shift_mlp, scale_mlp)
+        query = query + gate_mlp.unsqueeze(1) * self.mlp(x)
+        return query
+
+
+class AdaLNCoarseDecoder(nn.Module):
+    def __init__(self, config: MeanfuserConfig):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [AdaLNCoarseDecoderLayer(config) for _ in range(config.coarse_decoder_layers)]
+        )
+        self.norm = nn.LayerNorm(config.tf_d_model)
+
+    def reset_adaln_zero(self):
+        for layer in self.layers:
+            layer.reset_adaln_zero()
+
+    def forward(self, query, memory, condition):
+        for layer in self.layers:
+            query = layer(query, memory, condition)
+        return self.norm(query)
 
 
 class TransformerCoarseTrajectoryHead(nn.Module):
@@ -43,30 +134,10 @@ class TransformerCoarseTrajectoryHead(nn.Module):
         self._use_condition_cat = getattr(
             config, "use_transformer_coarse_condition_cat", False
         )
-        self._use_status_query_in_transformer_query = getattr(
-            config, "use_transformer_coarse_status_query_in_transformer_query", False
-        )
-        self._use_status_film_modulation = getattr(
-            config, "use_transformer_coarse_status_film_modulation", False
-        )
-        # 当前最佳实验：condition_cat=True，status_film=True，因此 coarse head 用单个 condition_decoder。
-        self._use_condition_decoder = (
-            self._use_condition_cat
-            or self._use_status_query_in_transformer_query
-            or self._use_status_film_modulation
-        )
+        self._use_condition_decoder = self._use_condition_cat
         if self._use_condition_decoder:
-            # condition_decoder: tgt [B, 1, 128] attends memory [B, 1054, 128]，层数为 coarse_decoder_layers=3。
-            condition_decoder_layer = nn.TransformerDecoderLayer(
-                d_model=config.tf_d_model,
-                nhead=config.tf_num_head,
-                dim_feedforward=config.tf_d_ffn,
-                dropout=config.tf_dropout,
-                batch_first=True,
-            )
-            self.condition_decoder = nn.TransformerDecoder(
-                condition_decoder_layer, config.coarse_decoder_layers
-            )
+            # AdaLN decoder: ego status controls each coarse decoder layer through shift/scale/gate.
+            self.condition_decoder = AdaLNCoarseDecoder(config)
             coarse_condition_max_tokens = getattr(
                 config, "coarse_condition_max_tokens", 1200
             )
@@ -78,9 +149,6 @@ class TransformerCoarseTrajectoryHead(nn.Module):
             self.pos_emb = nn.Parameter(torch.zeros(1, 1, config.tf_d_model))
 
         self.status_proj = nn.Linear(config.tf_d_model, config.tf_d_model, bias=False)
-        if self._use_status_film_modulation:
-            # status_film: status_query [B, 1, 128] -> gamma/beta [B, 1, 128] + [B, 1, 128]。
-            self.status_film = nn.Linear(config.tf_d_model, 2 * config.tf_d_model)
         self.norm = nn.LayerNorm(config.tf_d_model)
         self.trajectory_recon = nn.Sequential(
             # trajectory latent [B, 128] -> coarse_diff_traj [B, 8*4]。
@@ -96,6 +164,7 @@ class TransformerCoarseTrajectoryHead(nn.Module):
         if self._use_condition_decoder:
             nn.init.normal_(self.cond_pos_emb, mean=0.0, std=0.02)
             nn.init.normal_(self.pos_emb, mean=0.0, std=0.02)
+            self.condition_decoder.reset_adaln_zero()
 
     def _init_weights(self, module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
@@ -134,23 +203,10 @@ class TransformerCoarseTrajectoryHead(nn.Module):
         if self._use_condition_decoder:
             # query [B, 1, 128] + pos_emb [1, 1, 128] -> [B, 1, 128]。
             query = query + self.pos_emb[:, : query.shape[1], :]
-            if self._use_status_film_modulation:
-                # status_query [B, 1, 128] -> gamma/beta [B, 1, 128]，用 ego status 调制 trajectory query。
-                gamma, beta = self.status_film(encoder_outputs["status_query"]).chunk(
-                    2, dim=-1
-                )
-                # FiLM: query = query * (1 + gamma) + beta，维度保持 [B, 1, 128]。
-                query = query * (1.0 + gamma) + beta
-                # status 已经通过 FiLM 注入，所以 condition memory 初始只放 bev_query [B, 1024, 128]。
-                cond_embeddings = [encoder_outputs["bev_query"]]
-            elif self._use_status_query_in_transformer_query:
-                query = query + self.status_proj(encoder_outputs["status_query"])
-                cond_embeddings = [encoder_outputs["bev_query"]]
-            else:
-                cond_embeddings = [
-                    encoder_outputs["status_query"],
-                    encoder_outputs["bev_query"],
-                ]
+            # status_query [B, 1, 128] -> condition [B, 128]，用于 AdaLN shift/scale/gate。
+            condition = encoder_outputs["status_query"].squeeze(1)
+            # status 通过 AdaLN 注入 decoder，各层 memory 只保留 BEV/context 条件。
+            cond_embeddings = [encoder_outputs["bev_query"]]
 
             context_query = encoder_outputs.get("context_query", None)
             if context_query is not None:
@@ -169,10 +225,8 @@ class TransformerCoarseTrajectoryHead(nn.Module):
             cond_embeddings = (
                 cond_embeddings + self.cond_pos_emb[:, : cond_embeddings.shape[1], :]
             )
-            # condition_decoder: query [B,1,128] attends cond_embeddings [B,1054,128] -> [B,1,128]。
-            query = self.condition_decoder(query, cond_embeddings)
-            # query [B, 1, 128]，coarse latent 归一化。
-            query = self.norm(query)
+            # AdaLN decoder: status condition controls self-attn/cross-attn/MLP at every layer.
+            query = self.condition_decoder(query, cond_embeddings, condition)
         else:
             # 非当前实验分支：trajectory query 先 attend BEV，再 attend context，最后加 status。
             query = self.bev_decoder(query, encoder_outputs["bev_query"])
